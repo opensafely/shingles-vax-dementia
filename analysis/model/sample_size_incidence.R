@@ -1,16 +1,17 @@
 #!/usr/bin/env Rscript
-# Dementia incidence for the sample size calculation, run in each SDE before the main analysis (run_nation.R),
-# on the same extract. Apply the main analysis's cohort selection (SAP 5.2.1) and dementia follow-up (SAP
-# Table 3). Report the adults in the cohort on each side of the cutoff and, for ineligible adults only, the
-# dementia events, person-years and crude rates per 1000 person-years by age. Ineligible adults are not offered
-# RZV, so their rates estimate dementia incidence without the programme's vaccination at ages 65 to 69. No
-# eligible adult's outcome is used, so the comparison of the two sides stays unseen until the main analysis.
+# Dementia incidence for the sample size calculation, run in each SDE before run_nation.R on the same extract,
+# with its cohort selection (SAP 5.2.1) and dementia follow-up (SAP Table 3). Reports the adults in the cohort
+# on each side of the cutoff and, for ineligible adults only, dementia events, person-years and crude rates
+# per 1000 person-years by age. Ineligible adults are not offered RZV, and leaving out eligible adults'
+# outcomes keeps the comparison of the two sides unseen until the main analysis.
 #
 # Author/contact: Samantha Ip (hyi20@cam.ac.uk)
 #
 # Usage:   Rscript sample_size_incidence.R --nation England|Wales --data FILE --out DIR [--data-end DATE]
-# Options: --data-end DATE   Last date of complete linked data, as YYYY-MM-DD (default: the nation's data_end in
-#                            functions/config.R).
+#                                          [--vaccination-split index|earliest]
+# Options: --data-end DATE      Last date of complete linked data, as YYYY-MM-DD (default: the nation's data_end in
+#                               functions/config.R).
+#          --vaccination-split  As for run_nation.R (default index).
 #
 # Input:   --data, the extract for run_nation.R (README, "What the extract must contain").
 # Needs:   functions/*.R, and the R package arrow for a .arrow or .parquet extract.
@@ -24,24 +25,26 @@ this_file <- sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value = TR
 this_file <- gsub("~+~", " ", this_file, fixed = TRUE)          # Rscript encodes spaces in its own path
 here <- if (length(this_file)) dirname(normalizePath(this_file[1])) else getwd()
 for (f in sort(list.files(file.path(here, "functions"), pattern = "\\.R$", full.names = TRUE))) source(f)
+use_project_library(here)
 
-opt <- parse_args(commandArgs(TRUE), list(nation = NA, data = NA, out = NA, "data-end" = NA))
+opt <- parse_args(commandArgs(TRUE), list(nation = NA, data = NA, out = NA, "data-end" = NA, "vaccination-split" = NA))
 nation <- opt$nation
 if (!isTRUE(nation %in% names(NATIONS)) || is.na(opt$data) || is.na(opt$out)) {
-  stop("Usage: Rscript sample_size_incidence.R --nation England|Wales --data FILE --out DIR [--data-end DATE]")
+  stop("Usage: Rscript sample_size_incidence.R --nation England|Wales --data FILE --out DIR [--data-end DATE] ",
+       "[--vaccination-split index|earliest]")
 }
 cfg <- NATIONS[[nation]]
 if (!file.exists(opt$data[1])) stop("--data: no such file: ", opt$data[1])
-if (!is.na(opt[["data-end"]][1])) {
-  cfg$data_end <- as.Date(opt[["data-end"]][1], format = "%Y-%m-%d")
-  if (is.na(cfg$data_end)) stop("--data-end must be a date as YYYY-MM-DD")
-}
+cfg$data_end <- last_data_date(opt[["data-end"]], cfg$data_end, STUDY)
+STUDY$vaccination_split <- vaccination_split(opt[["vaccination-split"]], STUDY)
 rule <- cfg$sdc
 out <- opt$out
 dir.create(out, recursive = TRUE, showWarnings = FALSE)
 log_open(file.path(out, "log.txt"))
 log_line("EPI-ZOSTER-110 dementia incidence for the sample size: ", nation, " (", cfg$tre, ")")
 log_line("Follow-up to ", format(min(STUDY$study_end, cfg$data_end)))
+log_line("Prior vaccination: RZV or ZVL before the ", if (STUDY$vaccination_split == "index") "index date (SAP 5.2.1.2)" else
+  "earliest possible 65th birthday (--vaccination-split earliest)")
 log_line("Counts in this log are rounded to ", rule$round_to, ", and withheld at ", rule$redact_at_or_below, " or fewer")
 
 # ---- Cohort selection (SAP 5.2.1), as in run_nation.R ----

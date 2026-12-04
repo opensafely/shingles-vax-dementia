@@ -11,7 +11,7 @@ data_checks <- function(d, nation, bin, study, rule) {
   idc <- intersect(c("patient_id", "alf_pe", "ALF_PE"), names(d))
   off <- as.integer(d$var_date_birth - d$bin_start)       # days into the recorded month or week
   index_gap <- abs(as.integer(d$var_date_index - d$index_date))
-  earliest <- pmax(add_years(d$bin_start, 65L), study$nip_start)   # earliest possible 65th birthday, or 1 Sep 2023
+  earliest <- earliest_65(d, study)
   gap <- as.integer(d$var_date_2vax_rzv - d$var_date_1vax_rzv)     # days from the first RZV dose to the second
   n <- c(
     "Rows in the extract" = nrow(d),
@@ -26,7 +26,9 @@ data_checks <- function(d, nation, bin, study, rule) {
       sum(d$out_date_dementia <= d$index_date + study$induction_days, na.rm = TRUE),
     "HZ dated on or before day 30 after the index date (outcome dates start on day 31)" =
       sum(d$out_date_hz <= d$index_date + study$induction_days, na.rm = TRUE),
-    "First RZV dose before the index date (counted as vaccinated)" = sum(d$var_date_1vax_rzv < d$index_date, na.rm = TRUE),
+    stats::setNames(sum(d$var_date_1vax_rzv < d$index_date, na.rm = TRUE),
+                    sprintf("First RZV dose before the index date (%s)",
+                            if (study$vaccination_split == "index") "excluded as previously vaccinated" else "counted as vaccinated")),
     "First RZV dose before the earliest possible 65th birthday (1 September 2023 if ineligible)" =
       sum(d$var_date_1vax_rzv < earliest, na.rm = TRUE),
     "Second RZV dose with no first dose" = sum(is.na(d$var_date_1vax_rzv) & !is.na(d$var_date_2vax_rzv)),
@@ -38,7 +40,7 @@ data_checks <- function(d, nation, bin, study, rule) {
     "Registered on the index date but deregistered by then" =
       sum(d$var_bin_registration %in% TRUE & d$var_date_deregistered <= d$index_date, na.rm = TRUE),
     "Death dated before the birth date" = sum(d$var_date_death < d$dob, na.rm = TRUE),
-    "var_date_lookback missing or not before the index date (prior rates missing)" =
+    "var_date_lookback missing or not before the index date" =
       sum(!((d$var_date_lookback < d$index_date) %in% TRUE))
   )
   if ("out_date_dementia_med" %in% names(d)) {
@@ -94,19 +96,15 @@ comorbidity_count <- function(co, flags) {
   ifelse(n >= 5, "5 or more", as.character(n))
 }
 
-# Group the number into COMORBIDITY_SUBGROUPS (config.R) for SAP 6.6 (ii), which estimates the effect of
-# receipt by baseline health, as healthier adults may be more likely to be vaccinated. The SAP names no
-# grouping. The number of conditions, which Table 6 also defines, puts baseline health in one variable, where
-# a subgroup for each condition would give many small analyses. Three groups, 0, 1, and 2 or more, order
-# adults by it while keeping each group large enough for its own Weibull model and delta.
+# Subgroups for SAP 6.6 (ii), receipt effects by baseline health. The SAP names no grouping. The number of
+# conditions (0, 1, 2 or more) puts baseline health in one variable, with groups large enough for their own
+# Weibull model and delta.
 comorbidity_subgroup <- function(co, flags) COMORBIDITY_SUBGROUPS[pmin(comorbidity_number(co, flags), 2L) + 1L]
 
-# The flags that the subgroups count: those recorded for at least min_flag_share (0.1%) of the cohort and for
-# more adults than the disclosure threshold. An empty or unfinished codelist would otherwise put every adult in
-# the 0 group, and a rarer condition, such as Huntington's disease at these ages, changes almost no adult's
-# group. Leaving it out in both nations keeps their subgroups the same, as pooling requires. In a cohort of
-# more than 9000 adults the 0.1% share is the stricter condition, so the nations' different thresholds cannot
-# make their subgroups differ.
+# Flags counted for the subgroups: those recorded for at least min_flag_share (0.1%) of the cohort and for
+# more adults than the disclosure threshold. This leaves out empty codelists and conditions too rare to
+# matter. Above 9000 adults the 0.1% share is the stricter condition, so the nations' different thresholds
+# cannot make their subgroups differ.
 subgroup_flags <- function(co, flags, study, rule) {
   n <- vapply(flags, function(v) sum(co[[v]] %in% TRUE), numeric(1))
   flags[n >= study$min_flag_share * nrow(co) & n > rule$redact_at_or_below]
@@ -161,11 +159,10 @@ summarise_group <- function(co, keep, vars) {
   do.call(rbind, rows)
 }
 
-# Apply count suppression and rounding before calculating percentages. Percentages are of the whole group,
-# missing values included. Suppress a mean, SD, median or quartile that describes no more adults than the
-# disclosure threshold, and round the rest to 3 decimal places to limit disclosure risk (README, "National
-# analysis", "Outputs").
-# Three places also keep the SMDs that baseline_smd() computes from the rounded means and SDs close to exact.
+# Suppress and round counts before calculating percentages, which are of the whole group, missing values
+# included. Withhold any mean, SD, median or quartile describing no more adults than the disclosure threshold,
+# and round the rest to 3 decimal places, which limits disclosure risk and keeps the SMDs computed from them
+# close to exact.
 baseline_table <- function(co, vars, nation, rule) {
   vars <- prepare_vars(co, vars, nation)
   groups <- baseline_groups(co)
@@ -192,10 +189,9 @@ smd_numeric <- function(m1, s1, m0, s0) {
   ifelse(s > 0, (m1 - m0) / s, ifelse(m1 == m0, 0, NA))
 }
 
-# Calculate SMDs (SAP 6.3, 6.5.1) from the released baseline table, not from the confidential counts, means
-# and SDs, so that an SMD reveals nothing the table withholds. Compare eligible with ineligible adults and,
-# among eligible adults, vaccinated with not vaccinated. Treat categories as binary indicators. Suppress
-# SMDs when required inputs are withheld.
+# SMDs (SAP 6.3, 6.5.1) from the released baseline table, so that an SMD reveals nothing the table withholds:
+# eligible vs ineligible adults and, among eligible adults, vaccinated vs not. Categories are binary
+# indicators, and an SMD is withheld when one of its inputs is.
 baseline_smd <- function(bt) {
   comps <- list("Eligible vs ineligible" = c("Eligible", "Ineligible"),
                 "Vaccinated vs not vaccinated (eligible)" = c("Eligible, vaccinated", "Eligible, not vaccinated"))
@@ -258,12 +254,10 @@ events_summary <- function(co, fu, nation, outcome, study, rule) {
   out
 }
 
-# Tabulate events, person-years and crude rates per 1000 person-years by age in whole years, for the sample
-# size calculation (sample_size_incidence.R). Each day at risk counts at the adult's age on that day, from day
-# 31 after the index date to the end of follow-up (follow_up() in derive.R), and an event at the age on its
-# date. adults_followed counts the adults with any follow-up at that age, so an adult followed across a
-# birthday counts at both ages, and the ages' counts add up to more than the last row's, which covers all
-# ages together and counts each adult once. Events and person-years add up across the ages.
+# Events, person-years and crude rates per 1000 person-years by age in whole years, for the sample size
+# calculation (sample_size_incidence.R). Each day at risk, and each event, counts at the adult's age on that
+# day. adults_followed counts an adult at every age they are followed at, so only events and person-years add
+# up to the all-ages row, before withholding and rounding.
 incidence_by_age <- function(co, fu, nation, study, rule) {
   k <- fu$at_risk
   dob <- co$dob[k]
@@ -286,10 +280,8 @@ incidence_by_age <- function(co, fu, nation, study, rule) {
   out
 }
 
-# Tabulate RZV uptake by birth month, the proportion whose jump at the cutoff is delta (SAP 6.5.1). Receipt
-# is at least one recorded RZV dose by the end of the adult's follow-up for the outcome (follow_up() in
-# derive.R), so it can differ between dementia and HZ. run_nation.R passes the dementia follow-up, which
-# gives the uptake behind the dementia delta.
+# RZV uptake by birth month, whose jump at the cutoff is delta (SAP 6.5.1). Receipt is counted by the end of
+# each adult's follow-up for the outcome given (dementia, in run_nation.R).
 uptake_by_bin <- function(co, fu, nation, rule) {
   k <- fu$at_risk
   if (!any(k)) return(data.frame(nation = character(0), bin_start = as.Date(character(0)),

@@ -1,21 +1,7 @@
-# Required extract variables for the SAP's 3-year analysis, their types and permitted categories, and the
-# functions that read and check the extract. Names and types follow the dataset definition spreadsheet
-# (OS_dataset_definition.xlsx). The trial run checks names, types and categories against the README.
-#
-# Extract conventions:
-# - var_date_birth: the 15th of the recorded month (England) or the Thursday of the recorded week (Wales).
-#   Month-start or Monday dates are converted. Any other date stops the run.
-# - out_date_*: the first record from day 31 after the index date, when follow-up starts (SAP Table 3).
-# - var_date_1vax_rzv: the first RZV dose on or after the earliest possible 65th birthday (the first day of
-#   the recorded month or week, 65 years on), or 1 September 2023 for ineligible adults.
-#   pre_bin_vax_shingles flags RZV or ZVL receipt before that date.
-# - var_date_2vax_rzv: the first RZV dose at least 28 days (STUDY$min_dose_gap) after var_date_1vax_rzv, as
-#   an earlier record is likely to duplicate the first dose.
-# - pre_rate_hospitalisation and pre_rate_gpvisit: counts of admissions and visits, not rates, over the
-#   2 years before the index date, truncated at var_date_lookback (the start of registration or of data
-#   coverage). prior_rates() in derive.R annualises them.
-# - pre_bin_dementia: dementia diagnosis or medication up to day 30 after the index date. Other pre_bin_* flags
-#   refer to the period before the index date, and var_bin_* flags to the index date.
+# Required extract variables, their types and permitted categories, and the functions that read and check the
+# extract. Names and types follow the study's dataset definition, and the README gives each variable's
+# meaning. pre_bin_* flags refer to the period before the index date (pre_bin_dementia up to day 30 after it, and
+# pre_bin_vax_shingles before the earliest possible 65th birthday), and var_bin_* flags to the index date.
 #
 # Author/contact: Samantha Ip (hyi20@cam.ac.uk)
 
@@ -39,8 +25,8 @@ var_bin_registration      Binary       Inclusion  both
 pre_bin_ic                Binary       Exclusion  both
 pre_bin_vax_shingles      Binary       Exclusion  both
 var_date_lookback         Date         Core       both
-pre_rate_hospitalisation  Integer      Covariate  both
-pre_rate_gpvisit          Integer      Covariate  both
+pre_rate_hospitalisation  Float        Covariate  both
+pre_rate_gpvisit          Float        Covariate  both
 out_date_hz               Date         Outcome    both
 var_date_1vax_rzv         Date         Core       both
 var_date_2vax_rzv         Date         Core       both
@@ -67,9 +53,8 @@ CATEGORIES <- list(
                        "East", "London", "South East", "South West", "Unknown")
 )
 
-# Optional: the comorbidity flags (COMORBIDITIES in functions/config.R) and the first dementia medication
-# date on or after the index date (out_date_dementia_med). The latter contributes to the induction-period
-# exclusion in cohort_criteria() (SAP 5.2.1.2).
+# Optional columns: the comorbidity flags (COMORBIDITIES in config.R) and out_date_dementia_med, the first
+# dementia medication date on or after the index date (SAP 5.2.1.2).
 
 read_extract <- function(path) {
   p <- tolower(path)
@@ -101,7 +86,7 @@ prepare_extract <- function(d, nation) {
     v <- REQUIRED_VARIABLES$name[i]
     x <- if (v %in% names(d)) d[[v]] else rep(NA, nrow(d))
     d[[v]] <- switch(REQUIRED_VARIABLES$type[i],
-                     Date = as_date(x, v), Integer = as_int(x, v),
+                     Date = as_date(x, v), Integer = as_int(x, v), Float = as_float(x, v),
                      Binary = as_flag(x, v), Categorical = as_cat(x, v))
   }
   extra <- intersect(names(COMORBIDITIES), names(d))               # optional comorbidity flags
@@ -119,28 +104,42 @@ blank_to_na <- function(x) {
   v
 }
 
-# Stop on values that cannot be read as YYYY-MM-DD dates. Read a date-time as its calendar date in its own time
-# zone, so that midnight in British Summer Time stays on its day. No type check reports counts, because error
-# messages can reach job logs that are not disclosure-checked.
+# Read YYYY-MM-DD dates, with or without a time of day after them (as ISO 8601 or DB2 writes it), and a date-time
+# column as the calendar date in its own time zone, so that midnight in British Summer Time keeps its day. Stop on
+# anything else, such as a day-first date. No type check reports counts, as error messages can reach job logs that
+# are not disclosure-checked.
 as_date <- function(x, name) {
-  if (inherits(x, "Date")) return(x)
   if (inherits(x, "POSIXt")) return(as.Date(format(x, "%Y-%m-%d"), format = "%Y-%m-%d"))
+  if (inherits(x, "Date")) {                                       # whole days, as a Date can hold a time of day
+    days <- floor(as.numeric(x))
+    days[!is.finite(days)] <- NA
+    return(structure(days, class = "Date"))
+  }
   v <- blank_to_na(x)
-  out <- as.Date(v, format = "%Y-%m-%d")
+  time <- "([ T-][0-9]{1,2}[:.][0-9]{2}([:.][0-9]{2}([.,][0-9]+)?)?( ?(Z|UTC|GMT|[+-][0-9]{2}(:?[0-9]{2})?))?)?"
+  iso <- grepl(paste0("^[0-9]{4}-[0-9]{2}-[0-9]{2}", time, "$"), v)
+  out <- as.Date(ifelse(iso, substr(v, 1, 10), NA_character_), format = "%Y-%m-%d")
   bad <- sum(!is.na(v) & is.na(out))
   if (bad) stop(name, ": some values are not dates in YYYY-MM-DD form")
   out
 }
 
+# Read whole numbers, such as age in years. Stop on values that are not whole numbers.
 as_int <- function(x, name) {
-  if (is.numeric(x)) {
-    if (any(x != round(x), na.rm = TRUE)) stop(name, ": non-integer values")
-    return(as.integer(x))
+  v <- if (is.numeric(x)) x else blank_to_na(x)
+  out <- suppressWarnings(as.numeric(v))
+  if (any(!is.na(v) & (is.na(out) | out != round(out) | abs(out) > .Machine$integer.max))) {
+    stop(name, ": some values are not whole numbers")
   }
-  v <- blank_to_na(x)
-  out <- suppressWarnings(as.integer(v))
-  bad <- sum(!is.na(v) & is.na(out))
-  if (bad) stop(name, ": some values are not integers")
+  as.integer(out)
+}
+
+# Read non-negative numbers, such as rates. Stop on text, negative or infinite values.
+as_float <- function(x, name) {
+  v <- if (is.numeric(x)) NULL else blank_to_na(x)
+  out <- if (is.null(v)) as.numeric(x) else suppressWarnings(as.numeric(v))
+  if (!is.null(v) && any(!is.na(v) & is.na(out))) stop(name, ": some values are not numbers")
+  if (any(out < 0 | is.infinite(out), na.rm = TRUE)) stop(name, ": some values are negative or infinite")
   out
 }
 

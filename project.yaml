@@ -19,4 +19,53 @@ actions:
         results2: output/20260831/sample_size_incidence/sample_size_incidence.csv
         results3: output/20260831/sample_size_incidence/log.txt
         results4: output/20260831/sample_size_incidence/session_info.txt
+
+  modelrdd_20260831:
+    run: r:v3 analysis/model/run_nation.R
+      --nation England --data output/dataset_20260831.csv.gz --out output/20260831/rdd/ --boot 1000
+      --data-end 2026-08-31 --vaccination-split index
+    needs:
+    - generate_dataset_20260831
+    outputs:
+      moderately_sensitive:
+        results1: output/20260831/rdd/baseline_smd.csv
+        results2: output/20260831/rdd/baseline_table.csv
+        results3: output/20260831/rdd/cohort_selection.csv
+        results4: output/20260831/rdd/data_checks.csv
+        results5: output/20260831/rdd/density_by_bin.csv
+        results6: output/20260831/rdd/density_test.csv
+        results7: output/20260831/rdd/events_by_bin.csv
+        results8: output/20260831/rdd/events_summary.csv
+        results9: output/20260831/rdd/records_by_calendar_month.csv
+        results10: output/20260831/rdd/results_eligibility.csv
+        results11: output/20260831/rdd/results_incidence.csv
+        results12: output/20260831/rdd/results_receipt.csv
+        results13: output/20260831/rdd/settings.csv
+        results14: output/20260831/rdd/uptake_by_bin.csv
+        results15: output/20260831/rdd/log.txt
+        results16: output/20260831/rdd/session_info.txt
+        results17: output/20260831/rdd/fig_density.png
+        results18: output/20260831/rdd/fig_flowchart.png
+        results19: output/20260831/rdd/fig_rates_dementia.png
+        results20: output/20260831/rdd/fig_rates_hz.png
+        results21: output/20260831/rdd/fig_uptake.png
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
         
