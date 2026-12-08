@@ -1,9 +1,10 @@
 # Weibull proportional hazards (PH) RD model (SAP 6.4.1):
 #   h(t | r, z) = p*t^(p-1)*exp(b0 + br*r + bz*z + brz*r*z),
-# where t is years since the end of day 30 after the index date, r is years from the birth-date cutoff (the
-# SAP's x_i^c, in years, to within a day), and z indicates eligibility. Thus bz is the log HR at the cutoff.
+# where t is years from the start of follow-up on day 31 after the index date (the SAP's T), r is the running
+# variable in years (the SAP's x_i^c divided by 365.25), and z indicates eligibility. Thus bz is the log HR at
+# the cutoff.
 #
-# Fit using survival::survreg's accelerated failure time (AFT) parameterisation, in which a_z, the
+# Fits are returned in survival::survreg's accelerated failure time (AFT) parameterisation, in which a_z, the
 # coefficient of z, is the log time ratio (TR) at the cutoff, log HR = -a_z / scale and p = 1 / scale.
 # Collapsing identical records into frequency-weighted rows preserves the likelihood, and makes an
 # individual-level bootstrap sample a multinomial draw of the row frequencies.
@@ -24,7 +25,7 @@ collapse_rows <- function(x) {
   }
   rownames(x) <- NULL
   x$r <- x$r_days / 365.25                        # in years (the jump does not depend on the unit)
-  x$z <- as.integer(x$r_days >= 0)                # eligibility from the recorded bin (derive_birth() checks)
+  x$z <- as.integer(x$r_days > 0)                 # eligibility, as from the recorded bin (derive_birth() checks)
   x$rz <- x$r * x$z
   x$time <- x$time_days / 365.25
   x
@@ -39,63 +40,110 @@ rd_data <- function(co, fu, keep = rep(TRUE, nrow(co)), receipt = "vacc_by_end")
                       fu[k, receipt, drop = FALSE]))
 }
 
-# Fit the model with weights w (the counts n, or a bootstrap draw of them), adding the squared Newton
-# decrement to the fit. Require events on both sides of the cutoff, without which the likelihood has no
-# finite maximum, and a full-rank design, which needs at least two distinct birth dates on each side. The
-# caller sets the minimum number of events per side, never below 1: run_nation.R passes the nation's
-# min_events_side (8 in England, 10 in Wales) for every fit to the full data, and bootstrap refits keep the
-# default of 1. The error message gives no count, as it goes to the released log.
-fit_weibull_rd <- function(md, w = md$n, init = NULL, min_events_side = 1L) {
+# Fit the model with weights w (the counts n, or a bootstrap draw of them) by flexsurv (fit_flexsurv()), adding
+# the convergence diagnostics. flexsurv rather than survival::survreg, because from survival 3.8-3 survreg stops
+# whenever its own preliminary intercept-only fit fails, as it can for these heavily censored models. Requires
+# at least min_events_side events on each side of the cutoff (with none, the likelihood has no finite maximum),
+# and two distinct birth dates on each side. The error message gives no count, as it goes to the released log. A
+# fit that fails the convergence check is returned, and its estimates are left blank where it is used. `init` and
+# the result are in the AFT parameters (the coefficients a and the log scale). `fitter` can be replaced for testing.
+fit_weibull_rd <- function(md, w = md$n, init = NULL, min_events_side = 1L, maxit = 1000L, fitter = fit_flexsurv) {
   md$w <- w
   md <- md[md$w > 0, , drop = FALSE]
   side <- vapply(0:1, function(s) sum((md$event * md$w)[md$z == s]), numeric(1))
   if (min(side) < max(1, min_events_side)) stop("too few events on one side of the cutoff to fit the model")
-  if (qr(cbind(1, md$r, md$z, md$rz))$rank < 4) stop("too few distinct birth dates on one side of the cutoff to fit the model")
+  X <- cbind("(Intercept)" = 1, r = md$r, z = md$z, rz = md$rz)
+  if (qr(X)$rank < 4) stop("too few distinct birth dates on one side of the cutoff to fit the model")
   if (is.null(init)) init <- exponential_start(md)
-  # Right-censored Weibull regression with frequency weights and model-based standard errors. In Stata
-  # terms: stset time [fweight=w], failure(event), then streg r z rz, distribution(weibull) time.
-  f <- survival::survreg(survival::Surv(time, event) ~ r + z + rz, data = md, weights = md$w, dist = "weibull",
-                         init = init, control = survival::survreg.control(maxiter = 100))
-  f$newton_decrement <- newton_decrement(f, md)
+  f <- tryCatch(fitter(md, init, maxit), error = function(e) stop("flexsurv: ", conditionMessage(e), call. = FALSE))
+  d <- convergence_diagnostics(f, md)
+  f[names(d)] <- d
   f
 }
 
-# Initialise the Weibull fit using an exponential PH model fitted by Poisson regression. In simulations,
-# this improved stability under heavy censoring.
+# flexsurv::flexsurvreg's right-censored Weibull regression (dist = "weibull"), with frequency weights and
+# model-based standard errors, from `init`, which keeps survreg out of the fit: without starting values,
+# flexsurv computes its own with survreg. flexsurv maximises the Weibull likelihood with optim (BFGS), here to a
+# relative tolerance of 1e-14, as at optim's default it can stop short of the convergence check's standard. The
+# result is in survival::survreg's AFT parameters: flexsurv's log scale is the AFT intercept, its covariate
+# effects are the AFT coefficients, and the log of survreg's scale is minus flexsurv's log shape. iter counts
+# optim's gradient evaluations. flexsurv's warnings are kept in `warnings`, as the convergence check decides
+# whether the fit is used.
+fit_flexsurv <- function(md, init, maxit = 1000L) {
+  warns <- character(0)
+  fs <- withCallingHandlers(
+    flexsurv::flexsurvreg(survival::Surv(time, event) ~ r + z + rz, data = md, weights = w, dist = "weibull",
+                          inits = c(exp(-init[[5]]), exp(init[[1]]), init[2:4]),
+                          control = list(reltol = 1e-14, maxit = maxit)),
+    warning = function(cond) {
+      warns <<- c(warns, conditionMessage(cond))
+      invokeRestart("muffleWarning")
+    })
+  if (!is.matrix(fs$cov) || !all(is.finite(fs$cov))) {
+    stop("no covariance matrix, as the Hessian at the end of the fit is not finite")
+  }
+  est <- fs$res.t[, "est"]                       # log shape, log scale, then the coefficients of r, z and r*z
+  P <- matrix(0, 5, 5)
+  P[cbind(1:5, c(2, 3, 4, 5, 1))] <- c(1, 1, 1, 1, -1)
+  nm <- c("(Intercept)", "r", "z", "rz", "Log(scale)")
+  structure(list(coefficients = stats::setNames(est[2:5], nm[1:4]), scale = exp(-est[[1]]), loglik = fs$loglik,
+                 iter = unname(fs$opt$counts[2]), var = matrix(P %*% fs$cov %*% t(P), 5, 5, dimnames = list(nm, nm)),
+                 warnings = unique(warns)),
+            class = "weibull_rd")
+}
+
+# Starting values from an exponential PH model, fitted by Poisson regression.
 exponential_start <- function(md) {
   X <- cbind(1, md$r, md$z, md$rz)
   pg <- stats::glm.fit(X, md$event, weights = md$w, offset = log(md$time), family = stats::poisson())
   c(-pg$coefficients, 0)                  # with shape 1, the AFT coefficients are minus the PH ones
 }
 
-# Return the squared Newton decrement g'Vg, with g the score of the weighted log-likelihood and V survreg's
-# covariance matrix (the inverse observed information), both at the estimate and in survreg's parameters
-# (the AFT coefficients a and the log scale). A small value indicates approximate stationarity. The
-# log-likelihood is concave in the log-hazard coefficients b and the shape p, as each adult contributes
-# d log p, terms linear in (b, p) and -exp(p log t + x'b), each concave (d is the event indicator and
-# x = (1, r, z, r*z)). survreg's parameters, a = -b / p and log scale = -log p, are a smooth function of
-# (b, p) with a smooth inverse, so a stationary point in them is one in (b, p), and therefore the global
-# maximum. A finite maximum need not exist, however, and the decrement can pass the convergence check
-# without one, as when a side of the cutoff has no events (fit_weibull_rd() refuses such data).
-newton_decrement <- function(f, md) {
-  b <- stats::coef(f)
-  V <- stats::vcov(f)
-  if (!all(is.finite(b)) || !all(is.finite(V))) return(Inf)
-  X <- cbind(1, md$r, md$z, md$rz)
-  u <- (log(md$time) - drop(X %*% b)) / f$scale
-  eu <- exp(u)
-  g <- c(colSums(md$w * (eu - md$event) / f$scale * X), sum(md$w * (u * (eu - md$event) - md$event)))
-  drop(t(g) %*% V %*% g)
+# Diagnostics of a fit, from the score g and the observed information I at its estimate, worked out from the
+# formulas below rather than taken from flexsurv:
+#   newton_decrement  g'I^-1 g, the squared Newton decrement. Near 0 at a stationary point
+#   se_discrepancy    the largest relative difference between the fit's SEs and those from I
+# Both are Inf where I is numerically singular, as when the likelihood has no finite maximum.
+#
+# The Weibull PH log-likelihood
+#   l(b, p) = sum of w * (d * (log p + (p - 1) * log t + x'b) - t^p * exp(x'b))
+# is concave in the log-hazard coefficients b and the shape p itself (not its logarithm), as each adult
+# contributes d log p, terms linear in (b, p) and -exp(p log t + x'b), each concave. So where I, its second
+# derivatives with the sign changed, is positive definite, a stationary point is the only maximum, and it is
+# the same one in any smooth reparameterisation of (b, p), such as the AFT parameters.
+convergence_diagnostics <- function(f, md) {
+  none <- list(newton_decrement = Inf, se_discrepancy = Inf)
+  a <- unname(stats::coef(f))
+  p <- 1 / f$scale
+  v <- cbind(1, md$r, md$z, md$rz, log(md$time))            # derivatives of the log cumulative hazard in (b, p)
+  H <- exp(p * drop(v %*% c(-a, 1)))
+  events <- sum(md$w * md$event)
+  g <- colSums(md$w * (md$event - H) * v) + c(0, 0, 0, 0, events / p)
+  I <- crossprod(v, md$w * H * v)
+  I[5, 5] <- I[5, 5] + events / p^2
+  J <- rbind(cbind(diag(-p, 4), p * a), c(0, 0, 0, 0, -p))  # derivatives of (b, p) in the AFT parameters
+  g <- drop(crossprod(J, g))
+  I <- crossprod(J, I %*% J)
+  if (!all(is.finite(c(g, I))) || any(diag(I) <= 0)) return(none)
+  s <- 1 / sqrt(diag(I))                                    # scaled to a unit diagonal
+  R <- I * outer(s, s)
+  ev <- eigen(R, symmetric = TRUE, only.values = TRUE)$values
+  if (min(ev) <= 1e-8 * max(ev)) return(none)
+  V <- solve(R) * outer(s, s)
+  list(newton_decrement = drop(t(g) %*% V %*% g),
+       se_discrepancy = suppressWarnings(max(abs(sqrt(diag(f$var) / diag(V)) - 1))))
 }
 
-# Flag approximate convergence when the squared Newton decrement is below 1e-6, so that a further Newton
-# step would move each parameter by less than 0.001 of its SE. survreg's warnings, logged by fit_safely()
-# in utils.R, do not set this flag, because survreg can stop short of the maximum without warning.
-converged <- function(f) is.finite(f$newton_decrement) && f$newton_decrement < 1e-6
+# Converged if the squared Newton decrement is below 1e-6, so that a further Newton step would move each
+# parameter by less than 0.001 of its SE, and the fit's SEs agree with those from the information to 1%.
+# An optimiser can stop short of the maximum without an error or a warning, and where its Hessian does not give
+# a positive definite covariance matrix, flexsurv returns the nearest one that is. So this flag is what
+# marks a fit that cannot be used.
+converged <- function(f) isTRUE(f$newton_decrement < 1e-6) && isTRUE(f$se_discrepancy < 0.01)
 
 # For a fit that did not converge, keep the columns in `keep` (by default the convergence diagnostics) and
 # leave the estimates blank (NA).
-unconverged_na <- function(x, keep = c("iterations", "newton_decrement", "converged", "loglik")) {
+unconverged_na <- function(x, keep = c("iterations", "newton_decrement", "se_discrepancy", "converged", "loglik")) {
   x[setdiff(names(x), keep)] <- NA
   x
 }
@@ -105,7 +153,7 @@ unconverged_na <- function(x, keep = c("iterations", "newton_decrement", "conver
 # log HRs per year of later birth (per year younger), not per year of age.
 weibull_effects <- function(f) {
   b <- stats::coef(f)
-  V <- stats::vcov(f)
+  V <- f$var
   s <- f$scale
   k <- c("z", "Log(scale)")
   g <- c(-1 / s, b[["z"]] / s)                    # gradient of -a_z / scale in (a_z, log scale), a_z = log TR
@@ -118,21 +166,21 @@ weibull_effects <- function(f) {
              slope_eligible = -(b[["r"]] + b[["rz"]]) / s,
              iterations = f$iter,
              newton_decrement = f$newton_decrement,
+             se_discrepancy = f$se_discrepancy,
              converged = converged(f),
-             loglik = f$loglik[2])
+             loglik = utils::tail(f$loglik, 1))
 }
 
-# Return model-based cumulative failure probabilities F(t) = 1 - S(t) at the cutoff (r = 0) for ineligible
-# (z = 0) and eligible (z = 1) adults, and their difference. `years` counts from the index date, and the
-# model's clock starts `induction_days` later (30 in run_nation.R), so each value is the probability of the
-# outcome between the end of the induction period and `years` after the index date. Use
-# log-cumulative-hazard CIs for each probability, and a delta-method SE and CI for the difference.
+# Model-based cumulative failure probabilities F(t) = 1 - S(t) at the cutoff (r = 0) for ineligible (z = 0)
+# and eligible (z = 1) adults, and their difference, at t = `years` from the start of follow-up (SAP 6.4.1).
+# Follow-up to 31 August 2026 is at most 2.92 years, so t = 3 extends the fitted model by about a
+# month. CIs are on the log cumulative hazard scale, and by the delta method for the difference.
 #
-# Death and other exits are censored, so these are not competing-risks cumulative incidence functions.
-# Estimates apply to adults free of the outcome and in follow-up at the start of day 31.
-weibull_incidence <- function(f, years, induction_days = 0) {
+# Death and other exits are censored, so these are not competing-risks cumulative incidences. They apply to
+# the cohort, free of dementia and in follow-up at the start of day 31.
+weibull_incidence <- function(f, years) {
   b <- stats::coef(f)
-  V <- stats::vcov(f)
+  V <- f$var
   s <- f$scale
   pars <- colnames(V)
   at <- function(t, z) {
@@ -143,14 +191,13 @@ weibull_incidence <- function(f, years, induction_days = 0) {
     H <- exp(lh)
     list(F = 1 - exp(-H), lh = lh, se = sqrt(drop(t(g) %*% V %*% g)), dF = exp(-H) * H * g)
   }
-  do.call(rbind, lapply(years, function(y) {
-    t <- y - induction_days / 365.25
+  do.call(rbind, lapply(years, function(t) {
     i0 <- at(t, 0)
     i1 <- at(t, 1)
     dd <- i1$dF - i0$dF
     se_diff <- sqrt(drop(t(dd) %*% V %*% dd))
     ci <- function(i, sgn) 1 - exp(-exp(i$lh + sgn * 1.96 * i$se))
-    data.frame(years = y,
+    data.frame(years = t,
                inc_ineligible = i0$F, inc_ineligible_lci = ci(i0, -1), inc_ineligible_uci = ci(i0, 1),
                inc_eligible = i1$F, inc_eligible_lci = ci(i1, -1), inc_eligible_uci = ci(i1, 1),
                difference = i1$F - i0$F, se_difference = se_diff,
@@ -158,10 +205,9 @@ weibull_incidence <- function(f, years, induction_days = 0) {
   }))
 }
 
-# Return the model-based average event rate per 1000 person-years, H(T) / T with H the cumulative hazard,
-# over the planned follow-up of an adult born on each date of `dd` (from derive_birth()), from the end of
-# day 30 after the index date to `end`. These rates are the fitted lines of the incidence-rate figures by
-# birth month (fig_rates_*.png). Planned rather than observed follow-up is a disclosure control (README).
+# Model-based average event rate per 1000 person-years, H(T) / T with H the cumulative hazard, over the
+# planned follow-up of an adult born on each date of `dd`, from the end of day 30 after the index date to
+# `end`: the fitted lines of fig_rates_*.png. Planned, not observed, follow-up is used for disclosure control.
 planned_rate <- function(f, dd, study, end) {
   b <- stats::coef(f)
   r <- dd$r_days / 365.25

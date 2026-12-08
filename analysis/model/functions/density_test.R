@@ -11,9 +11,9 @@ density_bins <- function(co, cutoff) {
   agg <- rowsum(rep(1, nrow(co)), as.character(co$bin_start))
   start <- as.Date(rownames(agg))
   width <- co$bin_width[match(start, co$bin_start)]
-  # x is the midpoint of the bin's first and last days, in years from the cutoff.
+  # x is the middle of the bin, in years from the cutoff, which is midnight at the start of 1 September 1958.
   data.frame(bin_start = start, width_days = width, n = agg[, 1],
-             x = (as.numeric(start - cutoff) + (width - 1) / 2) / 365.25)
+             x = (as.numeric(start - cutoff) + width / 2) / 365.25)
 }
 
 mccrary_bandwidth <- function(x, y, right) {

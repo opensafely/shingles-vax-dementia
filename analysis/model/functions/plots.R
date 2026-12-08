@@ -1,7 +1,6 @@
-# Figures from the released descriptive tables and model estimates. As a disclosure-control measure, scale the
-# fitted birth-date densities by the rounded cohort count. Write placeholder figures when ggplot2 is not
-# installed or there is nothing to draw, because the OpenSAFELY job runner fails an action whose declared
-# outputs are missing.
+# Figures from the released tables and model estimates. For disclosure control, fitted birth-date densities
+# are scaled by the rounded cohort count. When ggplot2 is missing or there is nothing to draw, a placeholder
+# figure is written, as the OpenSAFELY job runner fails an action whose declared outputs are missing.
 #
 # Author/contact: Samantha Ip (hyi20@cam.ac.uk)
 
@@ -96,11 +95,9 @@ plot_uptake <- function(up, cutoff, title, rule) {
                                   sprintf("Counts rounded to %d and withheld at %d or fewer.", rule$round_to, rule$redact_at_or_below)))
 }
 
-# Cohort selection flowchart from one nation's selection_table() (cohort_selection.csv): the adults remaining
-# after each SAP 5.2.1 criterion, in the SAP's order, the adults excluded at each criterion beside it, and the
-# analysis cohort by eligibility at the foot. It uses the released counts, rounded to 5, and shows a withheld
-# count as "7 or fewer" in England and "9 or fewer" in Wales. The table can also be read back from the
-# released file and drawn outside the SDE.
+# Cohort selection flowchart from the released cohort_selection.csv: adults remaining after each criterion, those
+# excluded at it, and the cohort by eligibility at the foot. Withheld counts show as "7 or fewer" (England) or
+# "9 or fewer" (Wales).
 plot_flowchart <- function(sel, title, rule) {
   all <- sel[sel$group == "All", ]
   all <- all[order(all$step), ]
@@ -134,7 +131,7 @@ plot_flowchart <- function(sel, title, rule) {
                    plot.caption = ggplot2::element_text(colour = PAL[["ink2"]], hjust = 0),
                    plot.title.position = "plot", plot.caption.position = "plot",
                    plot.margin = ggplot2::margin(8, 8, 8, 8)) +
-    ggplot2::labs(title = title, caption = sprintf("Criteria of SAP 5.2.1, in its order. Counts rounded to %d and withheld at %d or fewer.",
+    ggplot2::labs(title = title, caption = sprintf("Criteria in the order of SAP 5.2.1, then follow-up on day 31. Counts rounded to %d and withheld at %d or fewer.",
                                                         rule$round_to, rule$redact_at_or_below))
 }
 
@@ -145,17 +142,25 @@ forest_plot <- function(df, xlab, title, log_x = TRUE, caption = NULL) {
   if (!nrow(df) || !requireNamespace("ggplot2", quietly = TRUE)) return(NULL)
   df$row <- factor(seq_len(nrow(df)), levels = rev(seq_len(nrow(df))))
   df$panel <- factor(df$panel, levels = unique(df$panel))
-  df$text <- sprintf("%.2f (%.2f to %.2f)", df$est, df$lci, df$uci)
+  df$text <- ifelse(is.na(df$lci) | is.na(df$uci), sprintf("%.2f (no interval)", df$est),
+                    sprintf("%.2f (%.2f to %.2f)", df$est, df$lci, df$uci))
   df$kind <- ifelse(df$pooled, "Pooled", "Nation")
-  lo <- min(df$lci, 1, na.rm = TRUE)
-  hi <- max(df$uci, 1, na.rm = TRUE)
-  x_scale <- if (log_x) ggplot2::scale_x_log10(limits = c(lo / 1.1, hi * 2.6)) else
-    ggplot2::scale_x_continuous(limits = c(min(lo, 0), hi + 0.9 * (hi - min(lo, 0))))
-  text_x <- if (log_x) hi * 1.25 else hi + 0.1 * (hi - min(lo, 0))
+  # A ratio or its limit can be 0 after rounding, which a log axis cannot show: an interval with such a limit
+  # runs to the edge of the axis, one with an infinite limit runs past all the others, and an estimate of 0 has no
+  # point.
+  shown <- function(v) v[is.finite(v) & (!log_x | v > 0)]
+  lo <- min(shown(c(df$lci, df$est, df$uci)), 1)
+  hi <- max(shown(c(df$lci, df$est, df$uci)), 1)
+  edge <- if (log_x) c(lo / 1.1, hi * (hi / lo)^0.5) else c(min(lo, 0), hi + 0.9 * (hi - min(lo, 0)))      # room for the text
+  df$from <- pmax(df$lci, edge[1])
+  df$to <- pmin(df$uci, if (log_x) hi * (hi / lo)^0.03 else hi)            # an infinite limit ends before the text
+  x_scale <- (if (log_x) ggplot2::scale_x_log10 else ggplot2::scale_x_continuous)(limits = edge)
+  text_x <- if (log_x) hi * (hi / lo)^0.05 else hi + 0.1 * (hi - min(lo, 0))
   ggplot2::ggplot(df, ggplot2::aes(y = row)) +
     ggplot2::geom_vline(xintercept = 1, colour = PAL[["ink2"]], linewidth = 0.4, linetype = "dashed") +
-    ggplot2::geom_errorbar(ggplot2::aes(xmin = lci, xmax = uci, colour = kind), orientation = "y", width = 0, linewidth = 0.7) +
-    ggplot2::geom_point(ggplot2::aes(x = est, colour = kind, shape = kind), size = 2.6) +
+    ggplot2::geom_errorbar(ggplot2::aes(xmin = from, xmax = to, colour = kind), orientation = "y", width = 0, linewidth = 0.7,
+                           na.rm = TRUE) +
+    ggplot2::geom_point(data = df[!log_x | df$est > 0, ], ggplot2::aes(x = est, colour = kind, shape = kind), size = 2.6) +
     ggplot2::geom_text(ggplot2::aes(x = text_x, label = text), hjust = 0, size = 3, colour = PAL[["ink"]]) +
     ggplot2::scale_y_discrete(labels = stats::setNames(df$label, as.character(df$row))) +
     x_scale +

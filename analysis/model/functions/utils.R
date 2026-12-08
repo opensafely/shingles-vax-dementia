@@ -47,6 +47,25 @@ age_on <- function(dob, on) {
   as.integer(format(on, "%Y")) - as.integer(format(dob, "%Y")) - (format(on, "%m%d") < format(dob, "%m%d"))
 }
 
+# The last date of complete data: --data-end where it is given, or else the nation's data_end (config.R). Stop if
+# it comes before the first day of follow-up, 31 days after the earliest index date.
+last_data_date <- function(arg, data_end, study) {
+  if (!is.na(arg[1])) {
+    data_end <- tryCatch(as_date(arg[1], "--data-end"), error = function(e) NA)
+    if (is.na(data_end)) stop("--data-end must be a date as YYYY-MM-DD", call. = FALSE)
+  }
+  first_day <- study$nip_start + study$induction_days + 1L
+  if (data_end < first_day) stop("the last date of complete data is before follow-up starts, on ", format(first_day), call. = FALSE)
+  data_end
+}
+
+# The rule for prior vaccination: --vaccination-split where it is given, or else STUDY's (config.R).
+vaccination_split <- function(arg, study) {
+  rule <- if (is.na(arg[1])) study$vaccination_split else arg[1]
+  if (!rule %in% c("index", "earliest")) stop("--vaccination-split must be index or earliest", call. = FALSE)
+  rule
+}
+
 # ---- Fitting and output ----
 
 # Log fitting errors and return NULL. Log the distinct warnings and keep them in the "warnings" attribute.
@@ -72,9 +91,9 @@ write_table <- function(df, dir, name) {
   invisible(df)
 }
 
-# Compute a combined MD5 checksum of the analysis code files from each file's name and MD5, ignoring folders.
-# Drop carriage returns before hashing and write the list byte for byte, so that Windows line endings, in the
-# files or from writing on Windows, give the same checksum.
+# One MD5 checksum of the analysis code files, from each file's name (without its folder) and MD5. Carriage
+# returns are dropped and the list is written byte for byte, so that Windows line endings give the same
+# checksum.
 code_checksum <- function(files) {
   f <- tempfile()
   on.exit(unlink(f))
